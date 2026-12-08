@@ -126,16 +126,13 @@ JOIN_A=$(docker exec tenant-a-worker kubeadm token create --print-join-command -
 echo "$JOIN_A"
 docker exec tenant-a-worker bash -c "$JOIN_A --ignore-preflight-errors=all"
 
-curl -sLO https://raw.githubusercontent.com/projectcalico/calico/v3.31.2/manifests/calico.yaml
-sed -i 's|# - name: CALICO_IPV4POOL_CIDR|- name: CALICO_IPV4POOL_CIDR|; s|#   value: "192.168.0.0/16"|  value: "10.244.0.0/16"|' calico.yaml
-grep -A1 "name: CALICO_IPV4POOL_CIDR" calico.yaml
-
-kubectl --kubeconfig tenant-a.kubeconfig apply -f calico.yaml
+kubectl --kubeconfig tenant-a.kubeconfig apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.31.2/manifests/calico.yaml
 kubectl --kubeconfig tenant-a.kubeconfig wait node --all --for=condition=Ready --timeout=300s
 kubectl --kubeconfig tenant-a.kubeconfig get nodes -o wide
+kubectl --kubeconfig tenant-a.kubeconfig get ippools.crd.projectcalico.org -o jsonpath='{.items[*].spec.cidr}{"\n"}'
 ```
 
-Calico's pod CIDR is set to the tenant `podCidr` (10.244.0.0/16). Calico is installed in the tenant, not the management cluster.
+Calico is installed in the tenant, not the management cluster. It reads the pod range from the tenant's `kubeadm-config` ConfigMap, which Kamaji fills from the TenantControlPlane `podCidr`, so the last command should print `10.244.0.0/16`. If it prints `192.168.0.0/16`, Calico did not pick up the tenant range.
 
 ## Step 6: Join tenant-b's worker and install Calico
 
@@ -144,9 +141,10 @@ JOIN_B=$(docker exec tenant-b-worker kubeadm token create --print-join-command -
 echo "$JOIN_B"
 docker exec tenant-b-worker bash -c "$JOIN_B --ignore-preflight-errors=all"
 
-kubectl --kubeconfig tenant-b.kubeconfig apply -f calico.yaml
+kubectl --kubeconfig tenant-b.kubeconfig apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.31.2/manifests/calico.yaml
 kubectl --kubeconfig tenant-b.kubeconfig wait node --all --for=condition=Ready --timeout=300s
 kubectl --kubeconfig tenant-b.kubeconfig get nodes -o wide
+kubectl --kubeconfig tenant-b.kubeconfig get ippools.crd.projectcalico.org -o jsonpath='{.items[*].spec.cidr}{"\n"}'
 ```
 
 ## Step 7: HAMi and a mock H100 in tenant-a
@@ -283,5 +281,5 @@ kubectl --kubeconfig tenant-a.kubeconfig annotate node tenant-a-worker hami.io/m
 ```bash
 docker rm -f tenant-a-worker tenant-b-worker
 kind delete cluster --name kamaji
-rm -f tenant-a.kubeconfig tenant-b.kubeconfig calico.yaml
+rm -f tenant-a.kubeconfig tenant-b.kubeconfig
 ```

@@ -1,4 +1,2 @@
 # tenant admin credentials, created during the workshop
 *.kubeconfig
-# downloaded during the workshop
-calico.yaml
