@@ -1,0 +1,31 @@
+apiVersion: kamaji.clastix.io/v1alpha1
+kind: TenantControlPlane
+metadata:
+  name: tenant-b
+  namespace: tenants
+  labels:
+    tenant.clastix.io: tenant-b
+spec:
+  controlPlane:
+    deployment:
+      replicas: 1
+    service:
+      serviceType: LoadBalancer
+  kubernetes:
+    version: "v1.37.0"
+    kubelet:
+      configurationJSONPatches:
+        - op: add
+          path: /cgroupDriver
+          value: systemd
+  networkProfile:
+    port: 6443
+    podCidr: 10.244.0.0/16
+  addons:
+    coreDNS: {}
+    kubeProxy: {}
+    konnectivity:
+      server:
+        port: 8132
+      agent:
+        mode: DaemonSet

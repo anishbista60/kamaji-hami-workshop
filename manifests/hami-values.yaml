@@ -1,0 +1,4 @@
+# Lab only: the mock device plugin never releases HAMi's node lock,
+# so let the lock expire after 10s instead of the default 5m.
+scheduler:
+  nodeLockExpire: "10s"

@@ -1,0 +1,4 @@
+# Pin the Kamaji controller to a known edge release (supports tenant v1.37)
+image:
+  tag: 26.12.2-edge
+resources: null
