@@ -4,18 +4,25 @@ Two isolated tenant clusters, each with one simulated **NVIDIA H100 80 GB**, sha
 
 Based on the blog post: https://anishbista.org/blog/multi-tenant-gpu-kubernetes-on-a-laptop-kamaji-hami/
 
-Run every command from this folder:
+Each step below is **one block**: copy the whole block and paste it into your terminal. Every block waits for its own resources, so when it returns, move to the next step.
+
+## Before you start
+
+- Linux host with Docker, 4 CPU cores, 8 GB of free RAM, 20 GB of disk
+- `kind` v0.33.0, `kubectl`, `helm`, `jq`
 
 ```bash
-cd ~/kamaji-hami-workshop
+git clone https://github.com/anishbista60/kamaji-hami-workshop.git
+cd kamaji-hami-workshop
 ```
+
+Run everything from this folder. Plain `kubectl` talks to the **management cluster**; `kubectl --kubeconfig tenant-a.kubeconfig` talks to **tenant-a**.
 
 ## Versions
 
 | Component | Version |
 |---|---|
-| kind | v0.33.0 |
-| Management cluster | Kubernetes v1.37.0 |
+| Management cluster | Kubernetes v1.37.0 (kind v0.33.0) |
 | Tenant clusters + workers | Kubernetes v1.37.0 |
 | cert-manager | v1.21.2 |
 | MetalLB | v0.16.1 (FRR-K8s mode) |
@@ -28,17 +35,15 @@ cd ~/kamaji-hami-workshop
 
 ```text
 manifests/
-├── kind-config.yaml              management cluster (kindest/node v1.37.0, pinned digest)
-├── metallb-pool.yaml             LoadBalancer IP range for tenant API servers
-├── kamaji-values.yaml            pins the Kamaji image
-├── hami-values.yaml              node lock expires after 10s (lab only)
-├── tenant-a/                     TenantControlPlane + GPU test pods
-└── tenant-b/                     TenantControlPlane + GPU test pod
+├── kind-config.yaml        management cluster (kindest/node v1.37.0, pinned digest)
+├── metallb-pool.yaml       LoadBalancer IP range for tenant API servers
+├── kamaji-values.yaml      pins the Kamaji image
+├── hami-values.yaml        node lock expires after 10s (lab only)
+├── tenant-a/               TenantControlPlane + GPU test pods
+└── tenant-b/               TenantControlPlane + GPU test pod
 ```
 
-Upstream components (cert-manager, MetalLB, Calico, Kamaji, HAMi, the mock device plugin) are installed straight from their release URLs and Helm repos.
-
-Plain `kubectl` talks to the **management cluster**. `kubectl --kubeconfig tenant-a.kubeconfig` talks to **tenant-a**.
+Upstream components (cert-manager, MetalLB, Calico, Kamaji, HAMi, the mock device plugin) are installed from their release URLs and Helm repos.
 
 ---
 
@@ -46,33 +51,17 @@ Plain `kubectl` talks to the **management cluster**. `kubectl --kubeconfig tenan
 
 ```bash
 kind create cluster --config manifests/kind-config.yaml
-```
 
-```bash
-kubectl get nodes
-```
-
-```bash
 kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.2/cert-manager.yaml
-```
+kubectl -n cert-manager wait pod --all --for=condition=Ready --timeout=300s
 
-```bash
-kubectl -n cert-manager wait pod --all --for=condition=Ready --timeout=180s
-```
-
-```bash
 kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.16.1/config/manifests/metallb-frr-k8s.yaml
-```
+kubectl -n metallb-system wait pod --all --for=condition=Ready --timeout=300s
 
-```bash
-kubectl -n metallb-system wait pod --all --for=condition=Ready --timeout=180s
-```
-
-Check your kind network's IPv4 subnet. `manifests/metallb-pool.yaml` uses `172.18.255.200-172.18.255.250`; edit it if your subnet is not `172.18.0.0/16`.
-
-```bash
 docker network inspect kind | grep Subnet
 ```
+
+`manifests/metallb-pool.yaml` uses `172.18.255.200-172.18.255.250`. If the IPv4 subnet printed above is not `172.18.0.0/16`, edit that file to a range inside your subnet, then apply it:
 
 ```bash
 kubectl apply -f manifests/metallb-pool.yaml
@@ -82,356 +71,217 @@ kubectl apply -f manifests/metallb-pool.yaml
 
 ```bash
 helm repo add clastix https://clastix.github.io/charts
-```
-
-```bash
+helm repo add hami-charts https://project-hami.github.io/HAMi/
 helm repo update
-```
 
-```bash
-helm upgrade --install kamaji clastix/kamaji --version 0.0.0+latest --namespace kamaji-system --create-namespace -f manifests/kamaji-values.yaml
-```
+helm upgrade --install kamaji clastix/kamaji --version 0.0.0+latest \
+  --namespace kamaji-system --create-namespace -f manifests/kamaji-values.yaml --wait --timeout 10m
 
-```bash
 kubectl -n kamaji-system get pods
 ```
-
-Wait until the Kamaji controller and `kamaji-etcd` pods are Running.
 
 ## Step 3: Create the tenant control planes
 
 ```bash
 kubectl create namespace tenants
-```
-
-```bash
 kubectl apply -f manifests/tenant-a/tenant-control-plane.yaml
-```
-
-```bash
 kubectl apply -f manifests/tenant-b/tenant-control-plane.yaml
-```
 
-Watch until both show `Ready` with an external IP (Ctrl+C to stop watching):
+kubectl -n tenants wait tcp/tenant-a --for=jsonpath='{.status.kubernetesResources.version.status}'=Ready --timeout=600s
+kubectl -n tenants wait tcp/tenant-b --for=jsonpath='{.status.kubernetesResources.version.status}'=Ready --timeout=600s
 
-```bash
-kubectl -n tenants get tcp -w
-```
+kubectl -n tenants get secret tenant-a-admin-kubeconfig -o jsonpath='{.data.admin\.conf}' | base64 -d > tenant-a.kubeconfig
+kubectl -n tenants get secret tenant-b-admin-kubeconfig -o jsonpath='{.data.admin\.conf}' | base64 -d > tenant-b.kubeconfig
 
-```bash
+kubectl -n tenants get tcp
 kubectl -n tenants get pods -o wide
 ```
 
-Each tenant control plane is one pod with 4 containers: `kube-apiserver`, `kube-scheduler`, `kube-controller-manager`, `konnectivity-server`.
+Each tenant control plane is one pod with 4 containers: `kube-apiserver`, `kube-scheduler`, `kube-controller-manager` and `konnectivity-server`. Its API server is exposed on a MetalLB IP.
 
-Save a kubeconfig for each tenant:
+## Step 4: Start the two worker containers
+
+Each worker is a `kindest/node` container on the kind network, joined to its tenant with `kubeadm`. Its version (v1.37.0) matches the tenant.
 
 ```bash
-kubectl -n tenants get secret tenant-a-admin-kubeconfig -o jsonpath='{.data.admin\.conf}' | base64 -d > tenant-a.kubeconfig
+docker run -d --name tenant-a-worker --hostname tenant-a-worker --network kind --privileged \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --tmpfs /tmp --tmpfs /run -v /var -v /lib/modules:/lib/modules:ro \
+  kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+
+docker run -d --name tenant-b-worker --hostname tenant-b-worker --network kind --privileged \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --tmpfs /tmp --tmpfs /run -v /var -v /lib/modules:/lib/modules:ro \
+  kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+
+sleep 20
+docker exec -i tenant-a-worker sh -c 'cat > /root/tenant.kubeconfig' < tenant-a.kubeconfig
+docker exec -i tenant-b-worker sh -c 'cat > /root/tenant.kubeconfig' < tenant-b.kubeconfig
 ```
 
-```bash
-kubectl -n tenants get secret tenant-b-admin-kubeconfig -o jsonpath='{.data.admin\.conf}' | base64 -d > tenant-b.kubeconfig
-```
+## Step 5: Join tenant-a's worker and install Calico
 
 ```bash
-kubectl --kubeconfig tenant-a.kubeconfig cluster-info
-```
+JOIN_A=$(docker exec tenant-a-worker kubeadm token create --print-join-command --kubeconfig /root/tenant.kubeconfig)
+echo "$JOIN_A"
+docker exec tenant-a-worker bash -c "$JOIN_A --ignore-preflight-errors=all"
 
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig cluster-info
-```
-
-## Step 4: Join a worker node to each tenant
-
-The worker is a `kindest/node` container on the kind network, joined with `kubeadm`. Its version (v1.37.0) matches the tenant.
-
-### tenant-a worker
-
-```bash
-docker run -d --name tenant-a-worker --hostname tenant-a-worker --network kind --privileged --security-opt seccomp=unconfined --security-opt apparmor=unconfined --tmpfs /tmp --tmpfs /run -v /var -v /lib/modules:/lib/modules:ro kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-```
-
-Wait about 15 seconds for systemd inside the container to start, then:
-
-```bash
-docker exec -i tenant-a-worker sh -c 'cat > /root/tenant-a.kubeconfig' < tenant-a.kubeconfig
-```
-
-```bash
-docker exec tenant-a-worker kubeadm token create --print-join-command --kubeconfig /root/tenant-a.kubeconfig
-```
-
-Copy the `kubeadm join ...` line it prints and run it inside the worker, adding `--ignore-preflight-errors=all` at the end:
-
-```bash
-docker exec tenant-a-worker <PASTE THE kubeadm join ... LINE HERE> --ignore-preflight-errors=all
-```
-
-Download Calico once and set its pod CIDR to the tenant `podCidr` (10.244.0.0/16). Both tenants use this file:
-
-```bash
 curl -sLO https://raw.githubusercontent.com/projectcalico/calico/v3.31.2/manifests/calico.yaml
-```
-
-```bash
 sed -i 's|# - name: CALICO_IPV4POOL_CIDR|- name: CALICO_IPV4POOL_CIDR|; s|#   value: "192.168.0.0/16"|  value: "10.244.0.0/16"|' calico.yaml
-```
-
-```bash
 grep -A1 "name: CALICO_IPV4POOL_CIDR" calico.yaml
-```
 
-Install Calico in the tenant (not the management cluster):
-
-```bash
 kubectl --kubeconfig tenant-a.kubeconfig apply -f calico.yaml
+kubectl --kubeconfig tenant-a.kubeconfig wait node --all --for=condition=Ready --timeout=300s
+kubectl --kubeconfig tenant-a.kubeconfig get nodes -o wide
 ```
 
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig get nodes -w
-```
+Calico's pod CIDR is set to the tenant `podCidr` (10.244.0.0/16). Calico is installed in the tenant, not the management cluster.
 
-Wait until `tenant-a-worker` is `Ready`.
-
-### tenant-b worker
+## Step 6: Join tenant-b's worker and install Calico
 
 ```bash
-docker run -d --name tenant-b-worker --hostname tenant-b-worker --network kind --privileged --security-opt seccomp=unconfined --security-opt apparmor=unconfined --tmpfs /tmp --tmpfs /run -v /var -v /lib/modules:/lib/modules:ro kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-```
+JOIN_B=$(docker exec tenant-b-worker kubeadm token create --print-join-command --kubeconfig /root/tenant.kubeconfig)
+echo "$JOIN_B"
+docker exec tenant-b-worker bash -c "$JOIN_B --ignore-preflight-errors=all"
 
-```bash
-docker exec -i tenant-b-worker sh -c 'cat > /root/tenant-b.kubeconfig' < tenant-b.kubeconfig
-```
-
-```bash
-docker exec tenant-b-worker kubeadm token create --print-join-command --kubeconfig /root/tenant-b.kubeconfig
-```
-
-```bash
-docker exec tenant-b-worker <PASTE THE kubeadm join ... LINE HERE> --ignore-preflight-errors=all
-```
-
-```bash
 kubectl --kubeconfig tenant-b.kubeconfig apply -f calico.yaml
+kubectl --kubeconfig tenant-b.kubeconfig wait node --all --for=condition=Ready --timeout=300s
+kubectl --kubeconfig tenant-b.kubeconfig get nodes -o wide
 ```
 
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig get nodes -w
-```
-
-## Step 5: HAMi and a mock H100 in each tenant
+## Step 7: HAMi and a mock H100 in tenant-a
 
 Do **not** label the workers `gpu=on`; that starts HAMi's real NVIDIA device plugin, which fails without a driver.
 
 ```bash
-helm repo add hami-charts https://project-hami.github.io/HAMi/
+export KUBECONFIG=$PWD/tenant-a.kubeconfig
+
+helm install hami hami-charts/hami --version 2.11.1 -n kube-system -f manifests/hami-values.yaml
+kubectl -n kube-system rollout status deploy/hami-scheduler --timeout=300s
+kubectl -n kube-system get configmap hami-scheduler-device
+
+kubectl apply -f https://raw.githubusercontent.com/Project-HAMi/mock-device-plugin/8be1424ec2e953cf07b08d6cb4c46127da5d50ff/k8s-mock-rbac.yaml
+kubectl apply -f https://raw.githubusercontent.com/Project-HAMi/mock-device-plugin/8be1424ec2e953cf07b08d6cb4c46127da5d50ff/k8s-mock-plugin.yaml
+
+kubectl patch node tenant-a-worker --subresource=status --type=json \
+  -p '[{"op":"add","path":"/status/capacity/nvidia.com~1gpu","value":"10"}]'
+kubectl annotate node tenant-a-worker \
+  'hami.io/node-nvidia-register=[{"id":"GPU-MOCK-A0","count":10,"devmem":81920,"devcore":100,"type":"NVIDIA-H100-80GB-HBM3","health":true,"numa":0,"mode":"hami-core"}]'
+
+sleep 30
+kubectl get node tenant-a-worker -o jsonpath='{.status.allocatable}' | jq
+
+unset KUBECONFIG
 ```
 
-```bash
-helm repo update
-```
+Expect `nvidia.com/gpu: 10`, `nvidia.com/gpumem: 81920` and `nvidia.com/gpucores: 100`: one H100 80 GB that up to 10 pods can share.
 
-### tenant-a
+## Step 8: HAMi and a mock H100 in tenant-b
 
 ```bash
-helm install hami hami-charts/hami --version 2.11.1 -n kube-system -f manifests/hami-values.yaml --kubeconfig tenant-a.kubeconfig
-```
+export KUBECONFIG=$PWD/tenant-b.kubeconfig
 
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig -n kube-system rollout status deploy/hami-scheduler --timeout=300s
-```
+helm install hami hami-charts/hami --version 2.11.1 -n kube-system -f manifests/hami-values.yaml
+kubectl -n kube-system rollout status deploy/hami-scheduler --timeout=300s
+kubectl -n kube-system get configmap hami-scheduler-device
 
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig -n kube-system get configmap hami-scheduler-device
-```
+kubectl apply -f https://raw.githubusercontent.com/Project-HAMi/mock-device-plugin/8be1424ec2e953cf07b08d6cb4c46127da5d50ff/k8s-mock-rbac.yaml
+kubectl apply -f https://raw.githubusercontent.com/Project-HAMi/mock-device-plugin/8be1424ec2e953cf07b08d6cb4c46127da5d50ff/k8s-mock-plugin.yaml
 
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig apply -f https://raw.githubusercontent.com/Project-HAMi/mock-device-plugin/8be1424ec2e953cf07b08d6cb4c46127da5d50ff/k8s-mock-rbac.yaml
-```
+kubectl patch node tenant-b-worker --subresource=status --type=json \
+  -p '[{"op":"add","path":"/status/capacity/nvidia.com~1gpu","value":"10"}]'
+kubectl annotate node tenant-b-worker \
+  'hami.io/node-nvidia-register=[{"id":"GPU-MOCK-B0","count":10,"devmem":81920,"devcore":100,"type":"NVIDIA-H100-80GB-HBM3","health":true,"numa":0,"mode":"hami-core"}]'
 
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig apply -f https://raw.githubusercontent.com/Project-HAMi/mock-device-plugin/8be1424ec2e953cf07b08d6cb4c46127da5d50ff/k8s-mock-plugin.yaml
-```
+sleep 30
+kubectl get node tenant-b-worker -o jsonpath='{.status.allocatable}' | jq
 
-Simulate 1 × H100 80 GB (81,920 MB, 100 cores, split into up to 10 pods):
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig patch node tenant-a-worker --subresource=status --type=json -p '[{"op":"add","path":"/status/capacity/nvidia.com~1gpu","value":"10"}]'
-```
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig annotate node tenant-a-worker 'hami.io/node-nvidia-register=[{"id":"GPU-MOCK-A0","count":10,"devmem":81920,"devcore":100,"type":"NVIDIA-H100-80GB-HBM3","health":true,"numa":0,"mode":"hami-core"}]'
-```
-
-About 30 seconds later the node advertises the card:
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig get node tenant-a-worker -o jsonpath='{.status.allocatable}' | jq
-```
-
-Expect `nvidia.com/gpu: 10`, `nvidia.com/gpumem: 81920`, `nvidia.com/gpucores: 100`.
-
-### tenant-b
-
-```bash
-helm install hami hami-charts/hami --version 2.11.1 -n kube-system -f manifests/hami-values.yaml --kubeconfig tenant-b.kubeconfig
-```
-
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig -n kube-system rollout status deploy/hami-scheduler --timeout=300s
-```
-
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig -n kube-system get configmap hami-scheduler-device
-```
-
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig apply -f https://raw.githubusercontent.com/Project-HAMi/mock-device-plugin/8be1424ec2e953cf07b08d6cb4c46127da5d50ff/k8s-mock-rbac.yaml
-```
-
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig apply -f https://raw.githubusercontent.com/Project-HAMi/mock-device-plugin/8be1424ec2e953cf07b08d6cb4c46127da5d50ff/k8s-mock-plugin.yaml
-```
-
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig patch node tenant-b-worker --subresource=status --type=json -p '[{"op":"add","path":"/status/capacity/nvidia.com~1gpu","value":"10"}]'
-```
-
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig annotate node tenant-b-worker 'hami.io/node-nvidia-register=[{"id":"GPU-MOCK-B0","count":10,"devmem":81920,"devcore":100,"type":"NVIDIA-H100-80GB-HBM3","health":true,"numa":0,"mode":"hami-core"}]'
-```
-
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig get node tenant-b-worker -o jsonpath='{.status.allocatable}' | jq
+unset KUBECONFIG
 ```
 
 ---
 
 ## Demo 1: three pods share one H100 (tenant-a)
 
-Each pod asks for 20,000 MB and 30% of the card.
+Each pod asks for 20,000 MB and 30% of the card. The `sleep 10` lets HAMi's node lock expire between pods.
 
 ```bash
-kubectl --kubeconfig tenant-a.kubeconfig apply -f manifests/tenant-a/gpu-share-1.yaml
+export KUBECONFIG=$PWD/tenant-a.kubeconfig
+
+kubectl apply -f manifests/tenant-a/gpu-share-1.yaml
+kubectl wait pod/gpu-share-1 --for=condition=Ready --timeout=120s
+sleep 10
+kubectl apply -f manifests/tenant-a/gpu-share-2.yaml
+kubectl wait pod/gpu-share-2 --for=condition=Ready --timeout=120s
+sleep 10
+kubectl apply -f manifests/tenant-a/gpu-share-3.yaml
+kubectl wait pod/gpu-share-3 --for=condition=Ready --timeout=120s
+
+kubectl get pods -o wide
+kubectl get pod gpu-share-1 -o jsonpath='{.spec.schedulerName}{"\n"}'
+kubectl describe pod gpu-share-1 | grep -E 'vgpu-devices-allocated|vgpu-node|BindingSucceed'
 ```
 
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig get pod gpu-share-1 -o jsonpath='{.spec.schedulerName}'
-```
+What to point out:
 
-Expect `hami-scheduler`: the tenant API server (in the management cluster) called HAMi's webhook (on the tenant worker) through the Konnectivity tunnel.
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig describe pod gpu-share-1
-```
-
-Look for `hami.io/vgpu-devices-allocated: GPU-MOCK-A0,NVIDIA,20000,30` and the `BindingSucceed` event.
-
-Wait about 10 seconds for HAMi's node lock to expire, then create the next pod. Repeat for the third.
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig apply -f manifests/tenant-a/gpu-share-2.yaml
-```
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig apply -f manifests/tenant-a/gpu-share-3.yaml
-```
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig get pods -o wide
-```
-
-All three run on `tenant-a-worker`: 60,000 MB and 90% of one H100 in use.
+- All three pods run on `tenant-a-worker`: 60,000 MB and 90% of one H100 in use.
+- `schedulerName` is `hami-scheduler`. The tenant API server runs in the management cluster, but HAMi's webhook runs on the tenant worker, so this proves the call went through Kamaji's Konnectivity tunnel.
+- `hami.io/vgpu-devices-allocated: GPU-MOCK-A0,NVIDIA,20000,30` shows the slice HAMi gave the pod.
 
 ## Demo 2: HAMi refuses to over-commit (tenant-a)
 
-A fourth 30% pod would need 120 of 100 cores:
-
 ```bash
-kubectl --kubeconfig tenant-a.kubeconfig apply -f manifests/tenant-a/gpu-share-4.yaml
+sleep 10
+kubectl apply -f manifests/tenant-a/gpu-share-4.yaml
+sleep 10
+kubectl apply -f manifests/tenant-a/gpu-mem-big.yaml
+sleep 15
+
+kubectl get pods
+kubectl describe pod gpu-share-4 | sed -n '/Events/,$p'
+kubectl describe pod gpu-mem-big | sed -n '/Events/,$p'
 ```
 
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig describe pod gpu-share-4
-```
-
-It stays Pending with `CardInsufficientCore`.
-
-A pod asking for 90,000 MB is bigger than the 81,920 MB card:
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig apply -f manifests/tenant-a/gpu-mem-big.yaml
-```
-
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig describe pod gpu-mem-big
-```
-
-It stays Pending with `CardInsufficientMemory`.
+- `gpu-share-4` would need 120 of 100 cores: it stays Pending with `CardInsufficientCore`.
+- `gpu-mem-big` asks for 90,000 MB on an 81,920 MB card: it stays Pending with `CardInsufficientMemory`.
 
 ## Demo 3: tenants can't see each other
 
-Run one GPU pod in tenant-b (40,000 MB, 50%):
-
 ```bash
+unset KUBECONFIG
+
 kubectl --kubeconfig tenant-b.kubeconfig apply -f manifests/tenant-b/gpu-share-b1.yaml
-```
+kubectl --kubeconfig tenant-b.kubeconfig wait pod/gpu-share-b1 --for=condition=Ready --timeout=120s
 
-Compare what each tenant's API server returns:
-
-```bash
+echo "===== tenant-a ====="
 kubectl --kubeconfig tenant-a.kubeconfig get nodes
-```
+kubectl --kubeconfig tenant-a.kubeconfig get pods
 
-```bash
+echo "===== tenant-b ====="
 kubectl --kubeconfig tenant-b.kubeconfig get nodes
-```
+kubectl --kubeconfig tenant-b.kubeconfig get pods
 
-```bash
-kubectl --kubeconfig tenant-a.kubeconfig get pods -A
-```
-
-```bash
-kubectl --kubeconfig tenant-b.kubeconfig get pods -A
-```
-
-Each tenant sees only its own worker, its own GPU pods and its own H100. Both control planes run in the same management cluster:
-
-```bash
+echo "===== management cluster ====="
 kubectl -n tenants get tcp,pods
 ```
+
+Each tenant sees only its own worker, its own GPU pods and its own H100, while both control planes run side by side in the management cluster.
 
 ---
 
 ## If a GPU pod is stuck on "node lock contention"
 
-HAMi locks a node while binding a GPU pod. On real GPUs the device plugin releases the lock; the mock plugin never does. `manifests/hami-values.yaml` makes the lock expire after 10 seconds (the default is 5 minutes). If a pod still sits Pending with `node lock contention`, release the lock by hand:
+HAMi locks a node while binding a GPU pod. On real GPUs the device plugin releases the lock; the mock plugin never does. `manifests/hami-values.yaml` makes the lock expire after 10 seconds (the default is 5 minutes). If a pod still sits Pending with `node lock contention`, release the lock by hand. Use the pod that was scheduled last, and the matching tenant:
 
 ```bash
 kubectl --kubeconfig tenant-a.kubeconfig annotate pod gpu-share-1 hami.io/bind-phase=success --overwrite
-```
-
-```bash
 kubectl --kubeconfig tenant-a.kubeconfig annotate node tenant-a-worker hami.io/mutex.lock-
 ```
-
-Use the name of the pod that was scheduled last, and `tenant-b` names for tenant-b.
 
 ## Clean up
 
 ```bash
-docker rm -f tenant-a-worker
-```
-
-```bash
-docker rm -f tenant-b-worker
-```
-
-```bash
+docker rm -f tenant-a-worker tenant-b-worker
 kind delete cluster --name kamaji
-```
-
-```bash
 rm -f tenant-a.kubeconfig tenant-b.kubeconfig calico.yaml
 ```
