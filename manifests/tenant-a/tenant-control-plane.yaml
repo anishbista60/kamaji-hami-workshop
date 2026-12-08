@@ -18,6 +18,10 @@ spec:
         - op: add
           path: /cgroupDriver
           value: systemd
+        # Allow the kubelet to start on hosts with swap on (Fedora/Ubuntu laptops)
+        - op: add
+          path: /failSwapOn
+          value: false
   networkProfile:
     port: 6443
     podCidr: 10.244.0.0/16
