@@ -1,0 +1,17 @@
+# LoadBalancer IPs for the tenant API servers.
+# Check the range is inside your kind network's IPv4 subnet:
+#   docker network inspect kind | grep Subnet
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: kind-ip-pool
+  namespace: metallb-system
+spec:
+  addresses:
+    - 172.18.255.200-172.18.255.250
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: empty
+  namespace: metallb-system
