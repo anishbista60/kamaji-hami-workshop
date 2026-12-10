@@ -217,9 +217,40 @@ unset KUBECONFIG
 
 ---
 
-## Demo 1: three pods share one H100 (tenant-a)
+## Demo 1: the problem, one pod takes the whole GPU (tenant-a)
 
-Each pod asks for 20,000 MB and 30% of the card. The `sleep 10` lets HAMi's node lock expire between pods.
+First, ask for the GPU the usual way: `nvidia.com/gpu: 1` with no memory or core amount. Each pod gets the entire H100 (all 81,920 MB and 100% of the cores), even if it needs only a little of it.
+
+```bash
+export KUBECONFIG=$PWD/tenant-a.kubeconfig
+
+kubectl apply -f manifests/tenant-a/gpu-whole-1.yaml
+kubectl wait pod/gpu-whole-1 --for=condition=Ready --timeout=120s
+sleep 10
+kubectl apply -f manifests/tenant-a/gpu-whole-2.yaml
+sleep 15
+
+kubectl get pods -o wide
+kubectl describe pod gpu-whole-1 | grep -E 'vgpu-devices-allocated'
+kubectl describe pod gpu-whole-2 | sed -n '/Events/,$p'
+```
+
+What to point out:
+
+- `gpu-whole-1` is Running and holds the whole card: `hami.io/vgpu-devices-allocated: GPU-MOCK-A0,NVIDIA,81920,100`.
+- `gpu-whole-2` stays Pending. The node has one H100 and it is already fully taken, so HAMi reports the card as out of memory or cores (for example `CardInsufficientMemory`).
+- This is the problem: one GPU, one pod, no matter how little of it the pod uses. Demo 2 fixes it by asking for slices.
+
+Remove both pods before the next demo:
+
+```bash
+kubectl delete pod gpu-whole-1 gpu-whole-2 --wait
+sleep 10
+```
+
+## Demo 2: three pods share one H100 (tenant-a)
+
+Now the fix: each pod asks for a slice, 20,000 MB and 30% of the card, instead of the whole GPU. The `sleep 10` lets HAMi's node lock expire between pods.
 
 ```bash
 export KUBECONFIG=$PWD/tenant-a.kubeconfig
@@ -244,7 +275,7 @@ What to point out:
 - `schedulerName` is `hami-scheduler`. The tenant API server runs in the management cluster, but HAMi's webhook runs on the tenant worker, so this proves the call went through Kamaji's Konnectivity tunnel.
 - `hami.io/vgpu-devices-allocated: GPU-MOCK-A0,NVIDIA,20000,30` shows the slice HAMi gave the pod.
 
-## Demo 2: HAMi refuses to over-commit (tenant-a)
+## Demo 3: HAMi refuses to over-commit (tenant-a)
 
 ```bash
 sleep 10
@@ -261,7 +292,7 @@ kubectl describe pod gpu-mem-big | sed -n '/Events/,$p'
 - `gpu-share-4` would need 120 of 100 cores: it stays Pending with `CardInsufficientCore`.
 - `gpu-mem-big` asks for 90,000 MB on an 81,920 MB card: it stays Pending with `CardInsufficientMemory`.
 
-## Demo 3: tenants can't see each other
+## Demo 4: tenants can't see each other
 
 ```bash
 unset KUBECONFIG
