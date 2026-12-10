@@ -1,6 +1,6 @@
 # Workshop: Multi-Tenant GPU Kubernetes with Kamaji and HAMi
 
-Two isolated tenant clusters, each with one simulated **NVIDIA H100 80 GB**, sharing GPUs in slices through HAMi. Everything runs on one machine with kind; no real GPU is needed.
+Two isolated tenant clusters, each with its own etcd and one simulated **NVIDIA H100 80 GB**, sharing GPUs in slices through HAMi. Everything runs on one machine with kind; no real GPU is needed.
 
 Based on the blog post: https://anishbista.org/blog/multi-tenant-gpu-kubernetes-on-a-laptop-kamaji-hami/
 
@@ -27,6 +27,7 @@ Run everything from this folder. Plain `kubectl` talks to the **management clust
 | cert-manager | v1.21.2 |
 | MetalLB | v0.16.1 (FRR-K8s mode) |
 | Kamaji | chart `0.0.0+latest`, image `26.12.2-edge` |
+| etcd (one per tenant) | chart `kamaji-etcd` 0.19.0 (etcd 3.6.12) |
 | Calico (in tenants) | v3.31.2 |
 | HAMi | chart 2.11.1 |
 | GPUs | HAMi mock device plugin, 1 × H100 80 GB per tenant |
@@ -37,10 +38,10 @@ Run everything from this folder. Plain `kubectl` talks to the **management clust
 manifests/
 ├── kind-config.yaml        management cluster (kindest/node v1.37.0, pinned digest)
 ├── metallb-pool.yaml       LoadBalancer IP range for tenant API servers
-├── kamaji-values.yaml      pins the Kamaji image
+├── kamaji-values.yaml      pins the Kamaji image, turns off the shared etcd
 ├── hami-values.yaml        node lock expires after 10s (lab only)
-├── tenant-a/               TenantControlPlane + GPU test pods
-└── tenant-b/               TenantControlPlane + GPU test pod
+├── tenant-a/               etcd values + TenantControlPlane + GPU test pods
+└── tenant-b/               etcd values + TenantControlPlane + GPU test pod
 ```
 
 Upstream components (cert-manager, MetalLB, Calico, Kamaji, HAMi, the mock device plugin) are installed from their release URLs and Helm repos.
@@ -80,6 +81,22 @@ helm upgrade --install kamaji clastix/kamaji --version 0.0.0+latest \
 kubectl -n kamaji-system get pods
 ```
 
+## Step 2b: One etcd per tenant
+
+Kamaji normally ships one etcd that all tenants share (the `default` DataStore). Here it is turned off in `manifests/kamaji-values.yaml`; instead each tenant gets its own single-member etcd. Each install registers a DataStore (`etcd-tenant-a`, `etcd-tenant-b`), and each TenantControlPlane points at its own DataStore with `spec.dataStore`.
+
+```bash
+helm upgrade --install etcd-tenant-a clastix/kamaji-etcd --version 0.19.0 \
+  --namespace kamaji-system -f manifests/tenant-a/etcd-values.yaml --wait --timeout 10m
+helm upgrade --install etcd-tenant-b clastix/kamaji-etcd --version 0.19.0 \
+  --namespace kamaji-system -f manifests/tenant-b/etcd-values.yaml --wait --timeout 10m
+
+kubectl get datastores
+kubectl -n kamaji-system get pods -l application=kamaji-etcd
+```
+
+You should see two DataStores and two etcd pods (`etcd-tenant-a-0`, `etcd-tenant-b-0`).
+
 ## Step 3: Create the tenant control planes
 
 ```bash
@@ -95,9 +112,10 @@ kubectl -n tenants get secret tenant-b-admin-kubeconfig -o jsonpath='{.data.admi
 
 kubectl -n tenants get tcp
 kubectl -n tenants get pods -o wide
+kubectl -n tenants get tcp -o custom-columns=NAME:.metadata.name,DATASTORE:.status.storage.dataStoreName
 ```
 
-Each tenant control plane is one pod with 4 containers: `kube-apiserver`, `kube-scheduler`, `kube-controller-manager` and `konnectivity-server`. Its API server is exposed on a MetalLB IP.
+Each tenant control plane is one pod with 4 containers: `kube-apiserver`, `kube-scheduler`, `kube-controller-manager` and `konnectivity-server`. Its API server is exposed on a MetalLB IP. The last command shows each tenant using its own DataStore.
 
 ## Step 4: Start the two worker containers
 
@@ -261,9 +279,10 @@ kubectl --kubeconfig tenant-b.kubeconfig get pods
 
 echo "===== management cluster ====="
 kubectl -n tenants get tcp,pods
+kubectl -n kamaji-system get pods -l application=kamaji-etcd
 ```
 
-Each tenant sees only its own worker, its own GPU pods and its own H100, while both control planes run side by side in the management cluster.
+Each tenant sees only its own worker, its own GPU pods and its own H100, while both control planes run side by side in the management cluster. Each one also keeps its state in its own etcd, so neither tenant's data shares a store with the other's.
 
 ---
 

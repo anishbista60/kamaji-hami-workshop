@@ -6,6 +6,7 @@ metadata:
   labels:
     tenant.clastix.io: tenant-b
 spec:
+  dataStore: etcd-tenant-b   # this tenant's own etcd, not a shared one
   controlPlane:
     deployment:
       replicas: 1

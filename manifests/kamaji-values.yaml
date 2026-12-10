@@ -2,3 +2,8 @@
 image:
   tag: 26.12.2-edge
 resources: null
+# No shared etcd: each tenant gets its own etcd (manifests/tenant-*/etcd-values.yaml)
+# and names it in spec.dataStore, so there is no default DataStore.
+defaultDatastoreName: ""
+kamaji-etcd:
+  deploy: false
