@@ -1,0 +1,19 @@
+# Dedicated etcd for tenant-a (chart clastix/kamaji-etcd).
+# It registers a cluster-scoped DataStore named etcd-tenant-a, which the
+# TenantControlPlane selects with spec.dataStore.
+replicas: 1   # one member is enough for a laptop lab; use 3 for HA
+datastore:
+  enabled: true
+  name: etcd-tenant-a
+# Certificates come from the self-signed Issuer the Kamaji chart creates
+selfSignedCertificates:
+  enabled: false
+certManager:
+  enabled: true
+  issuerRef:
+    name: kamaji-selfsigned-issuer
+    kind: Issuer
+    group: cert-manager.io
+persistentVolumeClaim:
+  size: 1Gi
+  retentionPolicyWhenDeleted: Delete
