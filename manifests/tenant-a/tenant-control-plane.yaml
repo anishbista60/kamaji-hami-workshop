@@ -1,0 +1,36 @@
+apiVersion: kamaji.clastix.io/v1alpha1
+kind: TenantControlPlane
+metadata:
+  name: tenant-a
+  namespace: tenants
+  labels:
+    tenant.clastix.io: tenant-a
+spec:
+  dataStore: etcd-tenant-a
+  controlPlane:
+    deployment:
+      replicas: 1
+    service:
+      serviceType: LoadBalancer
+  kubernetes:
+    version: "v1.37.0"
+    kubelet:
+      configurationJSONPatches:
+        - op: add
+          path: /cgroupDriver
+          value: systemd
+        # Allow the kubelet to start on hosts with swap on (Fedora/Ubuntu laptops)
+        - op: add
+          path: /failSwapOn
+          value: false
+  networkProfile:
+    port: 6443
+    podCidr: 10.244.0.0/16
+  addons:
+    coreDNS: {}
+    kubeProxy: {}
+    konnectivity:
+      server:
+        port: 8132
+      agent:
+        mode: DaemonSet

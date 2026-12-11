@@ -1,0 +1,2 @@
+# tenant admin credentials, created during the workshop
+*.kubeconfig

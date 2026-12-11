@@ -1,0 +1,16 @@
+replicas: 1
+datastore:
+  enabled: true
+  name: etcd-tenant-b
+# Certificates come from the self-signed Issuer the Kamaji chart creates
+selfSignedCertificates:
+  enabled: false
+certManager:
+  enabled: true
+  issuerRef:
+    name: kamaji-selfsigned-issuer
+    kind: Issuer
+    group: cert-manager.io
+persistentVolumeClaim:
+  size: 1Gi
+  retentionPolicyWhenDeleted: Delete
