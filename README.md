@@ -145,6 +145,13 @@ docker exec -i tenant-b-worker sh -c 'cat > /root/tenant.kubeconfig' < tenant-b.
 The tenant kubeconfigs point at MetalLB IPs (`172.18.255.200`, `172.18.255.201`) on the `kind` Docker network. On macOS, Docker runs inside a VM and the Mac has no route to that network, so `kubectl --kubeconfig tenant-a.kubeconfig` just times out. The fix: forward each tenant API server to localhost through the management cluster, and point your local kubeconfigs at `127.0.0.1`.
 
 ```bash
+# Workers: the original kubeconfig (MetalLB IP), straight from the secret
+kubectl -n tenants get secret tenant-a-admin-kubeconfig -o jsonpath='{.data.admin\.conf}' | base64 -d \
+  | docker exec -i tenant-a-worker sh -c 'cat > /root/tenant.kubeconfig'
+kubectl -n tenants get secret tenant-b-admin-kubeconfig -o jsonpath='{.data.admin\.conf}' | base64 -d \
+  | docker exec -i tenant-b-worker sh -c 'cat > /root/tenant.kubeconfig'
+
+# This Mac: the local kubeconfigs go through localhost
 kubectl --kubeconfig tenant-a.kubeconfig config set-cluster tenant-a --server=https://127.0.0.1:16443
 kubectl --kubeconfig tenant-b.kubeconfig config set-cluster tenant-b --server=https://127.0.0.1:26443
 
@@ -152,11 +159,13 @@ kubectl -n tenants port-forward svc/tenant-a 16443:6443 > /dev/null 2>&1 &
 kubectl -n tenants port-forward svc/tenant-b 26443:6443 > /dev/null 2>&1 &
 sleep 3
 
+docker exec tenant-a-worker grep server /root/tenant.kubeconfig
+docker exec tenant-b-worker grep server /root/tenant.kubeconfig
 kubectl --kubeconfig tenant-a.kubeconfig get ns
 kubectl --kubeconfig tenant-b.kubeconfig get ns
 ```
 
-- Run this **after** Step 4. The workers already have their own copy of the kubeconfig with the MetalLB IP, which they can reach because they sit on the `kind` network. Inside a worker, `127.0.0.1` is the worker itself, so it must not get the localhost version.
+- The workers must keep the MetalLB IP: they can reach it because they sit on the `kind` network, and inside a worker `127.0.0.1` is the worker itself. The two `grep` lines should print `https://172.18.255.200:6443` and `https://172.18.255.201:6443`. If a worker shows `127.0.0.1`, `kubeadm token create` in Step 5 or 6 hangs; this happens if you rerun Step 4 after this step, because Step 4 copies your (now localhost) local file. To fix it, just run this block again: it copies the workers' kubeconfig from the secret, not from your local file.
 - The tenant API server certificate already lists `127.0.0.1`, so TLS keeps working.
 - The port-forwards run in the background of this terminal. If you open a new terminal, or tenant `kubectl` commands fail with `connection refused`, start them again:
 
@@ -165,6 +174,8 @@ pkill -f 'port-forward svc/tenant-'
 kubectl -n tenants port-forward svc/tenant-a 16443:6443 > /dev/null 2>&1 &
 kubectl -n tenants port-forward svc/tenant-b 26443:6443 > /dev/null 2>&1 &
 ```
+
+- In Steps 5 and 6, kube-proxy may restart a few times on macOS with `could not set conntrack parameters ... nf_conntrack_max: permission denied` (Docker Desktop's VM doesn't let it change that setting). It settles on its own once it finds the value already high enough, and Calico follows; the `wait node ... --timeout=300s` line covers this. To watch it on the worker: `docker exec tenant-a-worker crictl ps -a --name kube-proxy`.
 
 ## Step 5: Join tenant-a's worker and install Calico
 
