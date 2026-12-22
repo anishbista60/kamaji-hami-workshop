@@ -2,6 +2,8 @@
 
 Two isolated tenant Kubernetes clusters, each with its own etcd, whose control planes run as **pods** in one management cluster with Kamaji. No control plane machines for the tenants: only worker nodes. Everything runs on one machine with kind.
 
+![Lab architecture](docs/architecture.png)
+
 Each tenant's control plane (API server, scheduler, controller manager, Konnectivity) runs as a pod in the management cluster, with its own etcd. Workers are containers on the `kind` network that join through a MetalLB IP. On macOS, `kubectl` goes through a port-forward on `127.0.0.1` (Step 4b).
 
 Each step is **one block**: paste it, wait for it to return, move on.
